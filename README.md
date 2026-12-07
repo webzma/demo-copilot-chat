@@ -1,36 +1,37 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Despacho & Rutas · PoC CopilotKit
 
-## Getting Started
+Prueba de concepto construida con **Next.js (App Router)** y **CopilotKit v2** (`@copilotkit/react-core/v2` + `@copilotkit/runtime/v2`) para validar la integración de un copiloto contextual dentro de una aplicación operativa de clientes.
 
-First, run the development server:
+## Qué demuestra esta PoC
+
+1. **Conciencia de pantalla (`useAgentContext`)**: el tablero expone en tiempo real el pedido seleccionado (`selected_order`), las rutas y sus capacidades (`routes_summary`), la lista completa de pedidos (`orders_list`) y la recomendación activa (`highlighted_recommendation`).
+2. **Acciones sobre la interfaz (`useFrontendTool`)**: el copiloto puede:
+   - `highlightAlternativeRoute`: resaltar visualmente una ruta alternativa recomendada en el tablero y mostrar una tarjeta generativa dentro del chat.
+   - `moveOrderToRoute`: ejecutar la reasignación del pedido y recalcular pesos y paradas al instante.
+   - `clearRouteHighlight`: limpiar el resaltado visual.
+3. **Dos modos de ejecución**:
+   - **Modo Demo AG-UI Local (por defecto, sin API key)**: utiliza `BuiltInAgent` en modo `type: "custom"` emitiendo eventos AG-UI reales (`TOOL_CALL_START`, `TOOL_CALL_ARGS`, `TOOL_CALL_END`, `TEXT_MESSAGE_CHUNK`) para probar todo el flujo extremo a extremo sin coste ni credenciales.
+   - **Modo LLM Real**: si defines `OPENAI_API_KEY`, `GOOGLE_API_KEY` o `ANTHROPIC_API_KEY` en `.env.local`, el runtime cambia automáticamente a `BuiltInAgent` conectado al modelo real.
+
+## Arranque rápido
 
 ```bash
+npm install
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Abre `http://localhost:3000`:
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+1. Verás el pedido `PED-4812` preseleccionado en `RUTA-MAD-02` (o haz clic en cualquier otro pedido del tablero).
+2. En el panel derecho (**Copiloto de Despacho**), pregunta:
+   - `¿Puedo mover este pedido a otra ruta?`
+3. El copiloto identificará automáticamente el pedido seleccionado sin que le des el código y resaltará en verde la ruta alternativa más adecuada en el tablero.
+4. Puedes confirmar el traslado desde el botón **Confirmar traslado aquí** o pidiéndolo en el chat (`Muévelo a la ruta recomendada`).
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## Configuración opcional con LLM real
 
-## Learn More
+Copia `.env.example` a `.env.local` y configura una clave:
 
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+```bash
+cp .env.example .env.local
+```
