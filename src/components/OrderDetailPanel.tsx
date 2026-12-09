@@ -365,7 +365,7 @@ export function OrderDetailPanel({
                             : "bg-slate-900 text-white hover:bg-indigo-600"
                         }`}
                       >
-                        Reasignar
+                        Revisar traslado
                         <ArrowRight className="h-3 w-3" />
                       </button>
                     </div>

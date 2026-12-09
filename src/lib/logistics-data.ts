@@ -52,7 +52,55 @@ export interface RouteCandidateEvaluation {
   score: number;
   projectedWeightKg: number;
   projectedUtilizationPct: number;
+  projectedStops: number;
   zoneMatch: boolean;
+}
+
+/**
+ * Snapshot of the order that was selected when the user submitted a query.
+ * It is the authoritative target for "este pedido" even if the board selection
+ * changes while the response is still being generated.
+ */
+export interface QueryOrderBinding {
+  orderId: string | null;
+  order: LogisticsOrder | null;
+  boundAt: string;
+  query: string;
+}
+
+/**
+ * Result of validating a move against the current board data. Both the board
+ * UI and the copilot tool call this same function so weight, stops and
+ * compatibility are never computed twice with different rules.
+ */
+export interface MoveValidation {
+  order: LogisticsOrder;
+  route: RouteWithMetrics;
+  feasible: boolean;
+  reasons: string[];
+  blockers: string[];
+  projectedWeightKg: number;
+  projectedUtilizationPct: number;
+  projectedStops: number;
+  remainingWeightAfterKg: number;
+  zoneMatch: boolean;
+}
+
+export interface MoveExecutionResult {
+  ok: boolean;
+  action?: "moved";
+  error?: string;
+  blockers?: string[];
+  orderId?: string;
+  fromRouteId?: string;
+  fromCode?: string;
+  toRouteId?: string;
+  toCode?: string;
+  toRouteName?: string;
+  projectedWeightKg?: number;
+  projectedUtilizationPct?: number;
+  projectedStops?: number;
+  remainingWeightAfterKg?: number;
 }
 
 export const INITIAL_ROUTES: LogisticsRoute[] = [
@@ -215,6 +263,76 @@ export function computeRoutesWithMetrics(
   });
 }
 
+/**
+ * Single source of truth for moving one order to one route. The board, the
+ * order inspector, the highlight tool and the move tool all call this function.
+ */
+export function evaluateOrderMove(
+  order: LogisticsOrder,
+  route: RouteWithMetrics,
+): MoveValidation {
+  const blockers: string[] = [];
+  const reasons: string[] = [];
+
+  const projectedWeightKg = route.currentWeightKg + order.weightKg;
+  const projectedUtilizationPct = Math.round(
+    (projectedWeightKg / route.maxWeightKg) * 100,
+  );
+  const projectedStops = route.currentStops + 1;
+  const remainingWeightAfterKg = Math.max(0, route.maxWeightKg - projectedWeightKg);
+  const hasWeightCapacity = route.remainingWeightKg >= order.weightKg;
+  const hasStopCapacity = route.remainingStops >= 1;
+  const zoneMatch = route.zones.includes(order.zone);
+  const fragileCompatible = order.priority !== "Frágil" || route.allowFragile;
+
+  if (order.routeId === route.id) {
+    blockers.push("El pedido ya pertenece a esa ruta.");
+  }
+
+  if (!hasWeightCapacity) {
+    blockers.push(
+      `Excede la carga disponible (${route.remainingWeightKg} kg libres vs ${order.weightKg} kg del pedido).`,
+    );
+  } else {
+    reasons.push(
+      `Capacidad suficiente: quedarían ${remainingWeightAfterKg} kg libres (${projectedUtilizationPct}% de ocupación).`,
+    );
+  }
+
+  if (!hasStopCapacity) {
+    blockers.push(`Sin paradas disponibles (${route.currentStops}/${route.maxStops}).`);
+  } else {
+    reasons.push(
+      `Dispone de ${route.remainingStops} parada${route.remainingStops > 1 ? "s" : ""} libre${route.remainingStops > 1 ? "s" : ""}.`,
+    );
+  }
+
+  if (!fragileCompatible) {
+    blockers.push("Vehículo sin acondicionamiento para mercancía frágil.");
+  } else if (order.priority === "Frágil") {
+    reasons.push("Vehículo apto para carga frágil.");
+  }
+
+  if (zoneMatch) {
+    reasons.push(`Cubre directamente la zona ${order.zone}.`);
+  } else {
+    reasons.push(`Zona ${order.zone} fuera de cobertura principal (requeriría desvío).`);
+  }
+
+  return {
+    order,
+    route,
+    feasible: blockers.length === 0,
+    reasons,
+    blockers,
+    projectedWeightKg,
+    projectedUtilizationPct,
+    projectedStops,
+    remainingWeightAfterKg,
+    zoneMatch,
+  };
+}
+
 export function evaluateRouteAlternatives(
   order: LogisticsOrder,
   routes: RouteWithMetrics[],
@@ -222,50 +340,8 @@ export function evaluateRouteAlternatives(
   return routes
     .filter((route) => route.id !== order.routeId)
     .map((route) => {
-      const blockers: string[] = [];
-      const reasons: string[] = [];
-
-      const projectedWeightKg = route.currentWeightKg + order.weightKg;
-      const projectedUtilizationPct = Math.round(
-        (projectedWeightKg / route.maxWeightKg) * 100,
-      );
-      const hasWeightCapacity = route.remainingWeightKg >= order.weightKg;
-      const hasStopCapacity = route.remainingStops >= 1;
-      const zoneMatch = route.zones.includes(order.zone);
-      const fragileCompatible =
-        order.priority !== "Frágil" || route.allowFragile;
-
-      if (!hasWeightCapacity) {
-        blockers.push(
-          `Excede la carga disponible (${route.remainingWeightKg} kg libres vs ${order.weightKg} kg del pedido).`,
-        );
-      } else {
-        reasons.push(
-          `Capacidad suficiente: quedarían ${route.maxWeightKg - projectedWeightKg} kg libres (${projectedUtilizationPct}% de ocupación).`,
-        );
-      }
-
-      if (!hasStopCapacity) {
-        blockers.push(`Sin paradas disponibles (${route.currentStops}/${route.maxStops}).`);
-      } else {
-        reasons.push(
-          `Dispone de ${route.remainingStops} parada${route.remainingStops > 1 ? "s" : ""} libre${route.remainingStops > 1 ? "s" : ""}.`,
-        );
-      }
-
-      if (!fragileCompatible) {
-        blockers.push("Vehículo sin acondicionamiento para mercancía frágil.");
-      } else if (order.priority === "Frágil") {
-        reasons.push("Vehículo apto para carga frágil.");
-      }
-
-      if (zoneMatch) {
-        reasons.push(`Cubre directamente la zona ${order.zone}.`);
-      } else {
-        reasons.push(`Zona ${order.zone} fuera de cobertura principal (requeriría desvío).`);
-      }
-
-      const feasible = hasWeightCapacity && hasStopCapacity && fragileCompatible;
+      const validation = evaluateOrderMove(order, route);
+      const { feasible, reasons, blockers, zoneMatch } = validation;
 
       let score = 0;
       if (feasible) {
@@ -273,7 +349,10 @@ export function evaluateRouteAlternatives(
         if (zoneMatch) score += 25;
         if (order.priority === "Urgente" && route.departure <= "08:50") score += 15;
         // Prefer balanced utilization around 60-85% without saturating
-        const slackBonus = Math.max(0, 15 - Math.abs(70 - projectedUtilizationPct) / 3);
+        const slackBonus = Math.max(
+          0,
+          15 - Math.abs(70 - validation.projectedUtilizationPct) / 3,
+        );
         score += Math.round(slackBonus);
       } else {
         score = Math.max(5, 30 - blockers.length * 12);
@@ -285,8 +364,9 @@ export function evaluateRouteAlternatives(
         reasons,
         blockers,
         score: Math.min(99, score),
-        projectedWeightKg,
-        projectedUtilizationPct,
+        projectedWeightKg: validation.projectedWeightKg,
+        projectedUtilizationPct: validation.projectedUtilizationPct,
+        projectedStops: validation.projectedStops,
         zoneMatch,
       };
     })
@@ -294,4 +374,26 @@ export function evaluateRouteAlternatives(
       if (a.feasible !== b.feasible) return a.feasible ? -1 : 1;
       return b.score - a.score;
     });
+}
+
+/**
+ * Builds the board recommendation from the canonical evaluation. Returns null
+ * when the candidate is not feasible, so an incompatible route can never be
+ * stored as "recommended".
+ */
+export function createHighlightRecommendation(
+  order: LogisticsOrder,
+  evaluation: RouteCandidateEvaluation,
+): HighlightRecommendation | null {
+  if (!evaluation.feasible) return null;
+
+  return {
+    orderId: order.id,
+    recommendedRouteId: evaluation.route.id,
+    reason: evaluation.reasons.slice(0, 2).join(" "),
+    score: evaluation.score,
+    projectedWeightKg: evaluation.projectedWeightKg,
+    projectedStops: evaluation.projectedStops,
+    createdAt: new Date().toISOString(),
+  };
 }

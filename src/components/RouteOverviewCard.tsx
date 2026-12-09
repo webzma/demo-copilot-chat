@@ -100,7 +100,7 @@ export function RouteOverviewCard({
               onClick={onConfirmMove}
               className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-emerald-700 active:scale-[0.98] cursor-pointer"
             >
-              Mover aquí
+              Revisar traslado
               <ArrowRight className="h-3.5 w-3.5" />
             </button>
           </div>

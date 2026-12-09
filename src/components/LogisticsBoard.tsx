@@ -1,17 +1,16 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CopilotChat,
-  ToolCallStatus,
   useAgentContext,
   useConfigureSuggestions,
+  useCopilotKit,
   useFrontendTool,
   type JsonSerializable,
 } from "@copilotkit/react-core/v2";
 import {
   AlertTriangle,
-  ArrowRight,
   CheckCircle2,
   ChevronRight,
   Clock,
@@ -31,13 +30,28 @@ import {
   INITIAL_ORDERS,
   INITIAL_ROUTES,
   computeRoutesWithMetrics,
+  createHighlightRecommendation,
+  evaluateOrderMove,
+  evaluateRouteAlternatives,
   type HighlightRecommendation,
   type LogisticsOrder,
+  type MoveExecutionResult,
   type OrderPriority,
+  type QueryOrderBinding,
 } from "@/lib/logistics-data";
 import type { RuntimeModeInfo } from "@/lib/runtime-config";
 import { RouteOverviewCard } from "@/components/RouteOverviewCard";
 import { isRouteSaturated } from "@/components/RouteCapacityMeter";
+import { MoveConfirmationDialog } from "@/components/MoveConfirmationDialog";
+import {
+  BoundCopilotChatInput,
+  ChatQueryBindingProvider,
+} from "@/components/ChatQueryBinding";
+import { BoardActionsProvider } from "@/components/BoardActionsContext";
+import {
+  HighlightToolResultCard,
+  MoveProposalCard,
+} from "@/components/ToolResultCards";
 import {
   OrderDetailPanel,
   PRIORITY_BADGE_STYLES,
@@ -52,26 +66,15 @@ const highlightRouteSchema = z.object({
   orderId: z.string().describe("ID del pedido analizado (ej. PED-4812)"),
   recommendedRouteId: z
     .string()
-    .describe("ID de la ruta alternativa recomendada (ej. RUTA-MAD-04)"),
-  reason: z.string().describe("Explicación breve de por qué conviene esta ruta"),
-  score: z
-    .number()
     .optional()
-    .describe("Puntuación de idoneidad sobre 100"),
-  projectedWeightKg: z
-    .number()
-    .optional()
-    .describe("Carga total estimada en kg si se mueve el pedido"),
-  projectedStops: z
-    .number()
-    .optional()
-    .describe("Paradas totales estimadas tras mover el pedido"),
+    .describe(
+      "ID de la ruta concreta que se quiere resaltar. Si se omite, el tablero elige la mejor alternativa factible con su propio cálculo.",
+    ),
 });
 
 const moveOrderSchema = z.object({
   orderId: z.string().describe("ID del pedido a trasladar"),
   targetRouteId: z.string().describe("ID de la ruta destino"),
-  reason: z.string().optional().describe("Motivo del traslado"),
 });
 
 const clearHighlightSchema = z.object({});
@@ -103,11 +106,22 @@ interface MoveFeedbackToast {
  * filterable order queue, order inspector, and contextual CopilotKit sidebar.
  */
 export function LogisticsBoard() {
+  const { copilotkit } = useCopilotKit();
   const [orders, setOrders] = useState<LogisticsOrder[]>(INITIAL_ORDERS);
   const [selectedOrderId, setSelectedOrderId] = useState<string | null>("PED-4812");
   const [highlighted, setHighlighted] = useState<HighlightRecommendation | null>(null);
   const [activityLog, setActivityLog] = useState<ActivityLogItem[]>([]);
   const [moveToast, setMoveToast] = useState<MoveFeedbackToast | null>(null);
+  const [moveError, setMoveError] = useState<{ id: string; message: string } | null>(null);
+  const [pendingMove, setPendingMove] = useState<{
+    orderId: string;
+    targetRouteId: string;
+  } | null>(null);
+  const [boundQuery, setBoundQuery] = useState<{
+    orderId: string | null;
+    query: string;
+    boundAt: string;
+  } | null>(null);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [runtimeMode, setRuntimeMode] = useState<RuntimeModeInfo | null>(null);
 
@@ -119,6 +133,20 @@ export function LogisticsBoard() {
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const nextEventIdRef = useRef(0);
+  // Used for revalidation at execution time so two rapid actions never read
+  // the same stale snapshot.
+  const ordersRef = useRef<LogisticsOrder[]>(INITIAL_ORDERS);
+  // CopilotChat keeps the first onSubmitMessage it receives, so the submit
+  // callback must read the live selection from a ref instead of a closure.
+  const selectedOrderIdRef = useRef<string | null>("PED-4812");
+
+  useEffect(() => {
+    ordersRef.current = orders;
+  }, [orders]);
+
+  useEffect(() => {
+    selectedOrderIdRef.current = selectedOrderId;
+  }, [selectedOrderId]);
 
   useEffect(() => {
     let active = true;
@@ -142,6 +170,13 @@ export function LogisticsBoard() {
     return () => clearTimeout(timer);
   }, [moveToast]);
 
+  // Auto-dismiss move error after 8 seconds
+  useEffect(() => {
+    if (!moveError) return;
+    const timer = setTimeout(() => setMoveError(null), 8000);
+    return () => clearTimeout(timer);
+  }, [moveError]);
+
   const routesWithMetrics = useMemo(
     () => computeRoutesWithMetrics(INITIAL_ROUTES, orders),
     [orders],
@@ -151,6 +186,47 @@ export function LogisticsBoard() {
     () => new Map(routesWithMetrics.map((route) => [route.id, route])),
     [routesWithMetrics],
   );
+
+  // The recommendation is always re-derived from current data. If the route
+  // stops being compatible, it is not shown as recommended any more.
+  const highlightedEvaluation = useMemo(() => {
+    if (!highlighted) return null;
+    const order = orders.find((o) => o.id === highlighted.orderId);
+    if (!order) return null;
+    return (
+      evaluateRouteAlternatives(order, routesWithMetrics).find(
+        (evaluation) => evaluation.route.id === highlighted.recommendedRouteId,
+      ) ?? null
+    );
+  }, [highlighted, orders, routesWithMetrics]);
+
+  const visibleHighlight = useMemo<HighlightRecommendation | null>(() => {
+    // A recommendation only belongs to the order currently selected. If the
+    // user changes selection, an older recommendation is not shown nor can be
+    // applied by mistake.
+    if (!highlighted || highlighted.orderId !== selectedOrderId) return null;
+    if (!highlightedEvaluation?.feasible) return null;
+    return {
+      ...highlighted,
+      reason: highlightedEvaluation.reasons.slice(0, 2).join(" "),
+      score: highlightedEvaluation.score,
+      projectedWeightKg: highlightedEvaluation.projectedWeightKg,
+      projectedStops: highlightedEvaluation.projectedStops,
+    };
+  }, [highlighted, highlightedEvaluation, selectedOrderId]);
+
+  const pendingMoveDetails = useMemo(() => {
+    if (!pendingMove) return null;
+    const order = orders.find((o) => o.id === pendingMove.orderId);
+    const targetRoute = routesWithMetrics.find((r) => r.id === pendingMove.targetRouteId);
+    if (!order || !targetRoute) return null;
+    return {
+      order,
+      fromRoute: routeById.get(order.routeId) ?? null,
+      targetRoute,
+      validation: evaluateOrderMove(order, targetRoute),
+    };
+  }, [pendingMove, orders, routesWithMetrics, routeById]);
 
   const fleetTelemetry = useMemo(() => {
     const totalWeightKg = routesWithMetrics.reduce((acc, r) => acc + r.currentWeightKg, 0);
@@ -246,16 +322,16 @@ export function LogisticsBoard() {
         const nextOrder = filteredOrders[nextIndex];
         if (nextOrder) {
           setSelectedOrderId(nextOrder.id);
-          if (highlighted && highlighted.orderId !== nextOrder.id) {
-            setHighlighted(null);
-          }
+          setHighlighted((prev) =>
+            prev && prev.orderId !== nextOrder.id ? null : prev,
+          );
         }
       }
     };
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [filteredOrders, selectedOrderId, highlighted]);
+  }, [filteredOrders, selectedOrderId]);
 
   const activeRouteFilter = routeFilterId ? routeById.get(routeFilterId) ?? null : null;
   const hasActiveFilters =
@@ -297,8 +373,8 @@ export function LogisticsBoard() {
 
   useAgentContext({
     description:
-      "highlighted_recommendation: La alternativa de ruta resaltada actualmente en el tablero",
-    value: toJsonSerializable(highlighted),
+      "highlighted_recommendation: La alternativa de ruta resaltada actualmente en el tablero, ya revalidada con los datos vigentes",
+    value: toJsonSerializable(visibleHighlight),
   });
 
   // 2. Sugerencias rápidas contextuales en el chat
@@ -314,11 +390,11 @@ export function LogisticsBoard() {
             ? `¿Puedo mover ${selectedOrder.id} a otra ruta?`
             : "¿Puedo mover este pedido a otra ruta?",
         },
-        ...(highlighted
+        ...(visibleHighlight
           ? [
               {
-                title: `Mover ${highlighted.orderId} a la recomendada`,
-                message: "Muévelo a la ruta recomendada",
+                title: `Mover ${visibleHighlight.orderId} a la recomendada`,
+                message: `Mueve ${visibleHighlight.orderId} a la ruta recomendada`,
               },
             ]
           : []),
@@ -328,10 +404,10 @@ export function LogisticsBoard() {
         },
       ],
     },
-    [selectedOrderId, highlighted],
+    [selectedOrderId, visibleHighlight],
   );
 
-  const appendLog = (text: string) => {
+  const appendLog = useCallback((text: string) => {
     const time = new Date().toLocaleTimeString("es-ES", {
       hour: "2-digit",
       minute: "2-digit",
@@ -340,188 +416,395 @@ export function LogisticsBoard() {
     nextEventIdRef.current += 1;
     const id = `log-${nextEventIdRef.current}`;
     setActivityLog((prev) => [{ id, text, time }, ...prev].slice(0, 8));
-  };
+  }, []);
 
-  const executeOrderMove = (
-    orderId: string,
-    targetRouteId: string,
-    options?: { isUndo?: boolean },
-  ) => {
-    const order = orders.find((o) => o.id === orderId);
-    const targetRoute = routesWithMetrics.find((r) => r.id === targetRouteId);
-    if (!order || !targetRoute) {
-      return { ok: false, error: "Pedido o ruta no encontrados." };
-    }
+  const showMoveError = useCallback((message: string) => {
+    nextEventIdRef.current += 1;
+    setMoveError({ id: `move-error-${nextEventIdRef.current}`, message });
+  }, []);
 
-    const fromRouteId = order.routeId;
-    if (fromRouteId === targetRouteId) {
-      return { ok: false, error: "El pedido ya pertenece a esa ruta." };
-    }
+  const executeOrderMove = useCallback(
+    (
+      orderId: string,
+      targetRouteId: string,
+      options?: { isUndo?: boolean; requireSelection?: boolean },
+    ): MoveExecutionResult => {
+      const currentOrders = ordersRef.current;
+      const currentRoutes = computeRoutesWithMetrics(INITIAL_ROUTES, currentOrders);
+      const order = currentOrders.find((o) => o.id === orderId);
+      const targetRoute = currentRoutes.find((r) => r.id === targetRouteId);
 
-    const fromRoute = routeById.get(fromRouteId);
-    const fromCode = fromRoute?.code ?? fromRouteId;
+      if (!order || !targetRoute) {
+        const error = "Pedido o ruta no encontrados con los datos vigentes.";
+        showMoveError(error);
+        return { ok: false, error };
+      }
 
-    setOrders((prev) =>
-      prev.map((o) => (o.id === orderId ? { ...o, routeId: targetRouteId } : o)),
-    );
-    setHighlighted(null);
-    appendLog(
-      options?.isUndo
-        ? `Deshecho: ${orderId} devuelto a ${targetRoute.code}`
-        : `${orderId} reasignado: ${fromCode} → ${targetRoute.code}`,
-    );
+      if (options?.requireSelection && selectedOrderIdRef.current !== orderId) {
+        const error = `La selección cambió: ${orderId} ya no es el pedido seleccionado. Selecciónalo de nuevo para aplicar el traslado.`;
+        showMoveError(error);
+        return { ok: false, error };
+      }
 
-    if (options?.isUndo) {
-      setMoveToast(null);
-    } else {
-      nextEventIdRef.current += 1;
-      setMoveToast({
-        id: `toast-${nextEventIdRef.current}`,
+      if (order.routeId === targetRouteId) {
+        const error = `${orderId} ya pertenece a ${targetRoute.code}.`;
+        showMoveError(error);
+        setHighlighted((prev) =>
+          prev && prev.orderId === orderId && prev.recommendedRouteId === targetRouteId
+            ? null
+            : prev,
+        );
+        return { ok: false, error };
+      }
+
+      const validation = evaluateOrderMove(order, targetRoute);
+      if (!validation.feasible) {
+        const error = `No se aplicó el traslado de ${orderId} a ${targetRoute.code}: ${validation.blockers.join(" ")}`;
+        showMoveError(error);
+        setHighlighted((prev) =>
+          prev && prev.orderId === orderId && prev.recommendedRouteId === targetRouteId
+            ? null
+            : prev,
+        );
+        return { ok: false, error, blockers: validation.blockers };
+      }
+
+      const fromRoute = currentRoutes.find((r) => r.id === order.routeId);
+      const fromCode = fromRoute?.code ?? order.routeId;
+      const nextOrders = currentOrders.map((o) =>
+        o.id === orderId ? { ...o, routeId: targetRouteId } : o,
+      );
+
+      // Update the ref eagerly so a second action in the same tick revalidates
+      // against the applied state, not against the stale render snapshot.
+      ordersRef.current = nextOrders;
+      setOrders(nextOrders);
+      setPendingMove(null);
+      setHighlighted((prev) => (prev && prev.orderId === orderId ? null : prev));
+      appendLog(
+        options?.isUndo
+          ? `Deshecho: ${orderId} devuelto a ${targetRoute.code}`
+          : `${orderId} reasignado: ${fromCode} → ${targetRoute.code}`,
+      );
+
+      if (options?.isUndo) {
+        setMoveToast(null);
+      } else {
+        nextEventIdRef.current += 1;
+        setMoveError(null);
+        setMoveToast({
+          id: `toast-${nextEventIdRef.current}`,
+          orderId,
+          fromRouteId: order.routeId,
+          toRouteId: targetRouteId,
+          fromCode,
+          toCode: targetRoute.code,
+        });
+      }
+
+      return {
+        ok: true,
+        action: "moved",
         orderId,
-        fromRouteId,
-        toRouteId: targetRouteId,
+        fromRouteId: order.routeId,
         fromCode,
+        toRouteId: targetRouteId,
         toCode: targetRoute.code,
-      });
-    }
+        toRouteName: targetRoute.name,
+        projectedWeightKg: validation.projectedWeightKg,
+        projectedUtilizationPct: validation.projectedUtilizationPct,
+        projectedStops: validation.projectedStops,
+        remainingWeightAfterKg: validation.remainingWeightAfterKg,
+      };
+    },
+    [appendLog, showMoveError],
+  );
 
-    return {
-      ok: true,
-      action: "moved",
-      orderId,
-      fromRouteId,
-      toRouteId: targetRouteId,
-      toRouteName: targetRoute.name,
-    };
-  };
+  const requestOrderMove = useCallback(
+    (orderId: string, targetRouteId: string) => {
+      const currentOrders = ordersRef.current;
+      const currentRoutes = computeRoutesWithMetrics(INITIAL_ROUTES, currentOrders);
+      const order = currentOrders.find((o) => o.id === orderId);
+      const targetRoute = currentRoutes.find((r) => r.id === targetRouteId);
+
+      if (!order || !targetRoute) {
+        showMoveError("Pedido o ruta no encontrados con los datos vigentes.");
+        return;
+      }
+
+      if (order.routeId === targetRouteId) {
+        showMoveError(`${orderId} ya pertenece a ${targetRoute.code}.`);
+        setHighlighted((prev) =>
+          prev && prev.orderId === orderId && prev.recommendedRouteId === targetRouteId
+            ? null
+            : prev,
+        );
+        return;
+      }
+
+      const validation = evaluateOrderMove(order, targetRoute);
+      if (!validation.feasible) {
+        showMoveError(
+          `No se puede mover ${orderId} a ${targetRoute.code}: ${validation.blockers.join(" ")}`,
+        );
+        setHighlighted((prev) =>
+          prev && prev.orderId === orderId && prev.recommendedRouteId === targetRouteId
+            ? null
+            : prev,
+        );
+        return;
+      }
+
+      setPendingMove({ orderId, targetRouteId });
+    },
+    [showMoveError],
+  );
+
+  const handleConfirmPendingMove = useCallback(() => {
+    if (!pendingMoveDetails) return;
+    executeOrderMove(
+      pendingMoveDetails.order.id,
+      pendingMoveDetails.targetRoute.id,
+      { requireSelection: true },
+    );
+    setPendingMove(null);
+  }, [executeOrderMove, pendingMoveDetails]);
+
+  const boardActions = useMemo(
+    () => ({
+      selectedOrderId,
+      confirmRecommendedMove: (orderId: string, targetRouteId: string) =>
+        executeOrderMove(orderId, targetRouteId, { requireSelection: true }),
+    }),
+    [executeOrderMove, selectedOrderId],
+  );
+
+  const handleChatSubmit = useCallback(
+    (message: string) => {
+      const order =
+        ordersRef.current.find((o) => o.id === selectedOrderIdRef.current) ?? null;
+      const binding: QueryOrderBinding = {
+        orderId: order?.id ?? null,
+        order: order ?? null,
+        boundAt: new Date().toISOString(),
+        query: message,
+      };
+
+      // Upsert synchronously in the submit callback, before the agent run
+      // starts, so the prompt is bound to the order selected at send time.
+      copilotkit.upsertContext("query-order-binding", {
+        description:
+          "query_order_binding: Pedido ligado a la consulta actual en el momento de enviarla. Es la fuente autoritativa para resolver 'este pedido', aunque selected_order cambie después. Si orderId es null, la consulta se envió sin pedido seleccionado.",
+        value: JSON.stringify(binding),
+      });
+
+      setBoundQuery({
+        orderId: binding.orderId,
+        query: binding.query,
+        boundAt: binding.boundAt,
+      });
+    },
+    [copilotkit],
+  );
+
+  // A recommendation that no longer passes the current calculation is simply
+  // not rendered: `visibleHighlight` is derived from live data on every render,
+  // so it can never be shown as recommended while infeasible.
 
   // 3. Herramienta Frontend: resaltar una ruta alternativa en el tablero
   useFrontendTool(
     {
       name: "highlightAlternativeRoute",
       description:
-        "Resalta visualmente en el tablero la ruta alternativa recomendada para un pedido y muestra el motivo.",
+        "Evalúa las alternativas con el mismo cálculo del tablero y resalta una ruta factible. Si no se indica recommendedRouteId, elige la de mayor puntuación. Devuelve los valores canónicos de peso, paradas y puntuación; nunca los inventes tú.",
       parameters: highlightRouteSchema,
-      handler: async ({
-        orderId,
-        recommendedRouteId,
-        reason,
-        score,
-        projectedWeightKg,
-        projectedStops,
-      }) => {
-        const order = orders.find((o) => o.id === orderId);
-        const route = routesWithMetrics.find((r) => r.id === recommendedRouteId);
+      handler: async ({ orderId, recommendedRouteId }) => {
+        const currentOrders = ordersRef.current;
+        const currentRoutes = computeRoutesWithMetrics(INITIAL_ROUTES, currentOrders);
+        const order = currentOrders.find((o) => o.id === orderId);
 
-        if (!order || !route) {
+        if (!order) {
           return {
             ok: false,
-            error: `No se encontró el pedido ${orderId} o la ruta ${recommendedRouteId}.`,
+            orderId,
+            error: `No se encontró el pedido ${orderId} con los datos vigentes.`,
           };
         }
 
-        const computedWeight = projectedWeightKg ?? route.currentWeightKg + order.weightKg;
-        const computedStops = projectedStops ?? route.currentStops + 1;
+        const evaluations = evaluateRouteAlternatives(order, currentRoutes);
+        const feasible = evaluations.filter((evaluation) => evaluation.feasible);
 
-        setSelectedOrderId(order.id);
-        setHighlighted({
-          orderId: order.id,
-          recommendedRouteId: route.id,
-          reason,
-          score: score ?? 92,
-          projectedWeightKg: computedWeight,
-          projectedStops: computedStops,
-          createdAt: new Date().toISOString(),
-        });
+        if (feasible.length === 0) {
+          setHighlighted((prev) => (prev && prev.orderId === orderId ? null : prev));
+          return {
+            ok: false,
+            orderId,
+            error: `Ninguna ruta alternativa es compatible con ${orderId} en este momento.`,
+            // One line per candidate so the card explains every reason without
+            // duplicating identical messages.
+            blockers: evaluations.map(
+              (evaluation) =>
+                `${evaluation.route.code}: ${evaluation.blockers.join(" ") || "sin capacidad compatible"}`,
+            ),
+          };
+        }
 
-        appendLog(`Copiloto recomendó ${route.code} para ${order.id}`);
+        let evaluation = feasible[0];
+
+        if (recommendedRouteId) {
+          const requested = evaluations.find(
+            (candidate) => candidate.route.id === recommendedRouteId,
+          );
+
+          if (!requested) {
+            return {
+              ok: false,
+              orderId,
+              error: `La ruta ${recommendedRouteId} no es una alternativa válida para ${orderId}.`,
+            };
+          }
+
+          if (!requested.feasible) {
+            setHighlighted((prev) =>
+              prev &&
+              prev.orderId === orderId &&
+              prev.recommendedRouteId === recommendedRouteId
+                ? null
+                : prev,
+            );
+            return {
+              ok: false,
+              orderId,
+              recommendedRouteId,
+              error: `La ruta ${requested.route.code} no es apta para ${orderId}.`,
+              blockers: requested.blockers,
+            };
+          }
+
+          evaluation = requested;
+        }
+
+        const recommendation = createHighlightRecommendation(order, evaluation);
+        if (!recommendation) {
+          return {
+            ok: false,
+            orderId,
+            error: `La ruta ${evaluation.route.code} no es apta para ${orderId}.`,
+            blockers: evaluation.blockers,
+          };
+        }
+
+        setHighlighted(recommendation);
+        appendLog(`Copiloto recomendó ${evaluation.route.code} para ${order.id}`);
 
         return {
           ok: true,
           action: "highlighted",
           orderId: order.id,
-          recommendedRouteId: route.id,
-          routeName: route.name,
-          reason,
-          remainingWeightAfterKg: Math.max(0, route.maxWeightKg - computedWeight),
+          recommendedRouteId: evaluation.route.id,
+          routeCode: evaluation.route.code,
+          routeName: evaluation.route.name,
+          reason: recommendation.reason,
+          score: evaluation.score,
+          currentWeightKg: evaluation.route.currentWeightKg,
+          projectedWeightKg: evaluation.projectedWeightKg,
+          projectedUtilizationPct: evaluation.projectedUtilizationPct,
+          currentStops: evaluation.route.currentStops,
+          projectedStops: evaluation.projectedStops,
+          maxWeightKg: evaluation.route.maxWeightKg,
+          maxStops: evaluation.route.maxStops,
+          remainingWeightAfterKg: Math.max(
+            0,
+            evaluation.route.maxWeightKg - evaluation.projectedWeightKg,
+          ),
+          isBest: feasible[0]?.route.id === evaluation.route.id,
         };
       },
-      render: ({ args, status }) => {
-        const isDone = status === ToolCallStatus.Complete;
-        const routeMeta = args.recommendedRouteId
-          ? routeById.get(args.recommendedRouteId)
-          : undefined;
-        return (
-          <div className="my-2 rounded-xl border border-emerald-200/90 bg-gradient-to-br from-emerald-50/95 to-teal-50/60 p-3 text-xs text-emerald-950 shadow-2xs">
-            <div className="flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-900">
-                <span className="flex h-4 w-4 items-center justify-center rounded bg-emerald-600 text-white">
-                  <Sparkles className="h-2.5 w-2.5" />
-                </span>
-                {isDone ? "Alternativa resaltada" : "Evaluando rutas..."}
-              </span>
-              {args.recommendedRouteId && (
-                <span className="rounded-md bg-emerald-600 px-2 py-0.5 font-mono text-[10px] font-bold text-white">
-                  {routeMeta?.code ?? args.recommendedRouteId}
-                </span>
-              )}
-            </div>
-            {args.reason && (
-              <p className="mt-1.5 leading-relaxed text-emerald-900/90">{args.reason}</p>
-            )}
-            {args.projectedWeightKg !== undefined && routeMeta && (
-              <div className="mt-2 flex items-center justify-between border-t border-emerald-200/70 pt-1.5 font-mono text-[10px] text-emerald-800 tabular-nums">
-                <span>
-                  Carga: {args.projectedWeightKg}/{routeMeta.maxWeightKg} kg
-                </span>
-                {args.score !== undefined && <span>{args.score} pts</span>}
-              </div>
-            )}
-          </div>
-        );
-      },
+      render: ({ args, status, result }) => (
+        <HighlightToolResultCard
+          status={status}
+          args={args}
+          result={result}
+        />
+      ),
     },
-    [orders, routesWithMetrics, routeById],
+    [appendLog],
   );
 
-  // 4. Herramienta Frontend: mover un pedido a otra ruta
+  // 4. Herramienta Frontend: preparar un traslado (no lo aplica)
   useFrontendTool(
     {
       name: "moveOrderToRoute",
       description:
-        "Mueve el pedido especificado a una ruta alternativa en el tablero y actualiza las capacidades.",
+        "Valida y prepara el traslado de un pedido a una ruta, pero NO lo aplica. Devuelve el destino y los valores canónicos para que el usuario confirme el traslado en la tarjeta del chat. Si la ruta no es compatible, devuelve ok:false y no se debe presentar como aplicada.",
       parameters: moveOrderSchema,
       handler: async ({ orderId, targetRouteId }) => {
-        return executeOrderMove(orderId, targetRouteId);
+        const currentOrders = ordersRef.current;
+        const currentRoutes = computeRoutesWithMetrics(INITIAL_ROUTES, currentOrders);
+        const order = currentOrders.find((o) => o.id === orderId);
+        const targetRoute = currentRoutes.find((r) => r.id === targetRouteId);
+
+        if (!order || !targetRoute) {
+          return {
+            ok: false,
+            action: "move_rejected",
+            orderId,
+            targetRouteId,
+            error: "Pedido o ruta no encontrados con los datos vigentes.",
+          };
+        }
+
+        const validation = evaluateOrderMove(order, targetRoute);
+        if (!validation.feasible) {
+          setHighlighted((prev) =>
+            prev &&
+            prev.orderId === orderId &&
+            prev.recommendedRouteId === targetRouteId
+              ? null
+              : prev,
+          );
+          return {
+            ok: false,
+            action: "move_rejected",
+            orderId,
+            targetRouteId,
+            targetRouteCode: targetRoute.code,
+            error: `No es seguro mover ${orderId} a ${targetRoute.code}.`,
+            blockers: validation.blockers,
+          };
+        }
+
+        const fromRoute = currentRoutes.find((r) => r.id === order.routeId);
+
+        return {
+          ok: true,
+          action: "move_pending_confirmation",
+          orderId,
+          fromRouteId: order.routeId,
+          fromRouteCode: fromRoute?.code ?? order.routeId,
+          targetRouteId,
+          targetRouteCode: targetRoute.code,
+          targetRouteName: targetRoute.name,
+          currentWeightKg: targetRoute.currentWeightKg,
+          projectedWeightKg: validation.projectedWeightKg,
+          projectedUtilizationPct: validation.projectedUtilizationPct,
+          currentStops: targetRoute.currentStops,
+          projectedStops: validation.projectedStops,
+          maxWeightKg: targetRoute.maxWeightKg,
+          maxStops: targetRoute.maxStops,
+          remainingWeightAfterKg: validation.remainingWeightAfterKg,
+        };
       },
-      render: ({ args, status }) => {
-        const isDone = status === ToolCallStatus.Complete;
-        const targetMeta = args.targetRouteId ? routeById.get(args.targetRouteId) : undefined;
-        return (
-          <div className="my-2 rounded-xl border border-indigo-200/90 bg-indigo-50/90 p-3 text-xs text-indigo-950 shadow-2xs">
-            <div className="flex items-center justify-between gap-2 font-semibold">
-              <span className="inline-flex items-center gap-1.5">
-                <CheckCircle2 className="h-3.5 w-3.5 text-indigo-600" />
-                {isDone ? "Reasignación aplicada" : "Aplicando reasignación..."}
-              </span>
-              {args.orderId && (
-                <span className="font-mono text-[10px] text-indigo-700">{args.orderId}</span>
-              )}
-            </div>
-            {args.orderId && args.targetRouteId && (
-              <div className="mt-1.5 inline-flex items-center gap-1.5 font-mono text-[11px] font-medium text-indigo-900">
-                <span>{args.orderId}</span>
-                <ArrowRight className="h-3 w-3 text-indigo-500" />
-                <span className="rounded bg-white px-1.5 py-0.5 ring-1 ring-indigo-200">
-                  {targetMeta?.code ?? args.targetRouteId}
-                </span>
-              </div>
-            )}
-          </div>
-        );
-      },
+      render: ({ args, status, result }) => (
+        <MoveProposalCard
+          status={status}
+          args={args}
+          result={result}
+          onConfirm={executeOrderMove}
+        />
+      ),
     },
-    [orders, routesWithMetrics, routeById],
+    [executeOrderMove],
   );
 
   // 5. Herramienta Frontend: limpiar resaltado
@@ -540,9 +823,7 @@ export function LogisticsBoard() {
 
   const handleSelectOrder = (orderId: string) => {
     setSelectedOrderId(orderId);
-    if (highlighted && highlighted.orderId !== orderId) {
-      setHighlighted(null);
-    }
+    setHighlighted((prev) => (prev && prev.orderId !== orderId ? null : prev));
   };
 
   const handleClearFilters = () => {
@@ -552,12 +833,17 @@ export function LogisticsBoard() {
   };
 
   const handleResetDemo = () => {
+    ordersRef.current = INITIAL_ORDERS;
     setOrders(INITIAL_ORDERS);
     setSelectedOrderId("PED-4812");
     setHighlighted(null);
     setActivityLog([]);
     setMoveToast(null);
+    setMoveError(null);
+    setPendingMove(null);
+    setBoundQuery(null);
     setIsHistoryOpen(false);
+    copilotkit.removeContext("query-order-binding");
     handleClearFilters();
   };
 
@@ -782,7 +1068,7 @@ export function LogisticsBoard() {
 
             <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 2xl:grid-cols-4">
               {routesWithMetrics.map((route) => {
-                const isHighlighted = highlighted?.recommendedRouteId === route.id;
+                const isHighlighted = visibleHighlight?.recommendedRouteId === route.id;
                 const isCurrentOfSelected = selectedOrder?.routeId === route.id;
                 const isFiltered = routeFilterId === route.id;
 
@@ -793,13 +1079,16 @@ export function LogisticsBoard() {
                     isFiltered={isFiltered}
                     isCurrentOfSelected={isCurrentOfSelected}
                     isHighlighted={isHighlighted}
-                    highlighted={isHighlighted ? highlighted : null}
+                    highlighted={isHighlighted ? visibleHighlight : null}
                     onToggleFilter={() =>
                       setRouteFilterId((prev) => (prev === route.id ? null : route.id))
                     }
                     onConfirmMove={() => {
-                      if (highlighted) {
-                        executeOrderMove(highlighted.orderId, highlighted.recommendedRouteId);
+                      if (visibleHighlight) {
+                        requestOrderMove(
+                          visibleHighlight.orderId,
+                          visibleHighlight.recommendedRouteId,
+                        );
                       }
                     }}
                     onDismissHighlight={() => setHighlighted(null)}
@@ -1052,11 +1341,16 @@ export function LogisticsBoard() {
                 order={selectedOrder}
                 currentRoute={selectedRoute}
                 routes={routesWithMetrics}
-                highlighted={highlighted}
-                onMoveOrder={(orderId, targetRouteId) => {
-                  executeOrderMove(orderId, targetRouteId);
-                }}
-                onClose={selectedOrder ? () => setSelectedOrderId(null) : undefined}
+                highlighted={visibleHighlight}
+                onMoveOrder={requestOrderMove}
+                onClose={
+                  selectedOrder
+                    ? () => {
+                        setSelectedOrderId(null);
+                        setHighlighted(null);
+                      }
+                    : undefined
+                }
               />
             </div>
           </section>
@@ -1105,25 +1399,96 @@ export function LogisticsBoard() {
               </button>
             </div>
 
+            {boundQuery?.orderId && boundQuery.orderId !== selectedOrder?.id && (
+              <div className="border-b border-amber-100 bg-amber-50/80 px-4 py-2 text-[11px] text-amber-900">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="min-w-0 truncate">
+                    Consulta ligada a{" "}
+                    <span className="font-mono font-semibold">{boundQuery.orderId}</span>
+                    {selectedOrder ? (
+                      <>
+                        {" "}· selección actual{" "}
+                        <span className="font-mono">{selectedOrder.id}</span>
+                      </>
+                    ) : (
+                      " · sin pedido seleccionado ahora"
+                    )}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      boundQuery.orderId && handleSelectOrder(boundQuery.orderId)
+                    }
+                    className="shrink-0 rounded-md bg-amber-100 px-2 py-0.5 font-semibold text-amber-900 transition hover:bg-amber-200 cursor-pointer"
+                  >
+                    Ver pedido
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="min-h-0 flex-1 overflow-hidden">
-              <CopilotChat
-                className="h-full"
-                labels={{
-                  chatInputPlaceholder: selectedOrder
-                    ? `Ej: ¿Puedo mover ${selectedOrder.id} a otra ruta?`
-                    : "Ej: ¿Cuál es la ocupación actual de las rutas?",
-                  welcomeMessageText:
-                    "Hola, superviso tus rutas y capacidades en tiempo real. Selecciona cualquier pedido y pregúntame si conviene reasignarlo.",
-                  chatInputToolbarSendButtonLabel: "Enviar",
-                  chatInputToolbarStopButtonLabel: "Detener",
-                  chatConnectingLabel: "Conectando con el copiloto...",
-                  chatScrollToBottomLabel: "Bajar al final",
-                }}
-              />
+              <BoardActionsProvider value={boardActions}>
+                <ChatQueryBindingProvider onBeforeSubmit={handleChatSubmit}>
+                  <CopilotChat
+                    className="h-full"
+                    input={BoundCopilotChatInput}
+                    labels={{
+                      chatInputPlaceholder: selectedOrder
+                        ? `Ej: ¿Puedo mover ${selectedOrder.id} a otra ruta?`
+                        : "Ej: ¿Cuál es la ocupación actual de las rutas?",
+                      welcomeMessageText:
+                        "Hola, superviso tus rutas y capacidades en tiempo real. Selecciona cualquier pedido y pregúntame si conviene reasignarlo.",
+                      chatInputToolbarSendButtonLabel: "Enviar",
+                      chatInputToolbarStopButtonLabel: "Detener",
+                      chatConnectingLabel: "Conectando con el copiloto...",
+                      chatScrollToBottomLabel: "Bajar al final",
+                    }}
+                  />
+                </ChatQueryBindingProvider>
+              </BoardActionsProvider>
             </div>
           </aside>
         </div>
       </div>
+
+      {pendingMoveDetails && (
+        <MoveConfirmationDialog
+          order={pendingMoveDetails.order}
+          fromRoute={pendingMoveDetails.fromRoute}
+          targetRoute={pendingMoveDetails.targetRoute}
+          validation={pendingMoveDetails.validation}
+          onConfirm={handleConfirmPendingMove}
+          onCancel={() => setPendingMove(null)}
+        />
+      )}
+
+      {/* Blocked or failed move feedback */}
+      {moveError && (
+        <div
+          role="alert"
+          aria-live="assertive"
+          className="animate-toast-enter fixed bottom-20 left-4 right-4 z-40 flex items-start justify-between gap-3 rounded-2xl border border-rose-900/50 bg-rose-950 px-4 py-3 text-xs text-white shadow-xl sm:bottom-5 sm:left-auto sm:right-6 sm:w-[min(24rem,calc(100vw-3rem))]"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-300" />
+            <div>
+              <div className="font-semibold text-rose-100">Traslado no aplicado</div>
+              <div className="mt-0.5 leading-relaxed text-rose-100/90">
+                {moveError.message}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setMoveError(null)}
+            aria-label="Cerrar aviso de error"
+            className="rounded-md p-1 text-rose-300 transition hover:bg-white/10 hover:text-white cursor-pointer"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Floating Move Feedback Toast with 1-Click Undo */}
       {moveToast && (

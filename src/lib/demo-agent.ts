@@ -5,11 +5,13 @@ import {
   evaluateRouteAlternatives,
   type HighlightRecommendation,
   type LogisticsOrder,
+  type QueryOrderBinding,
   type RouteWithMetrics,
 } from "./logistics-data";
 
 interface ParsedBoardContext {
   selectedOrder: LogisticsOrder | null;
+  queryBinding: QueryOrderBinding | null;
   routes: RouteWithMetrics[];
   orders: LogisticsOrder[];
   highlightedRecommendation: HighlightRecommendation | null;
@@ -27,6 +29,7 @@ function extractBoardContext(
   contextEntries: Array<{ description: string; value: string }> | undefined,
 ): ParsedBoardContext {
   let selectedOrder: LogisticsOrder | null = null;
+  let queryBinding: QueryOrderBinding | null = null;
   let routes: RouteWithMetrics[] = [];
   let orders: LogisticsOrder[] = [];
   let highlightedRecommendation: HighlightRecommendation | null = null;
@@ -35,7 +38,14 @@ function extractBoardContext(
     const desc = entry.description.toLowerCase();
     const parsed = tryParseJson<unknown>(entry.value);
 
-    if (desc.includes("selected_order") || desc.includes("pedido seleccionado")) {
+    if (
+      desc.includes("query_order_binding") ||
+      desc.includes("pedido ligado a la consulta")
+    ) {
+      if (parsed && typeof parsed === "object" && "orderId" in parsed) {
+        queryBinding = parsed as QueryOrderBinding;
+      }
+    } else if (desc.includes("selected_order") || desc.includes("pedido seleccionado")) {
       if (parsed && typeof parsed === "object" && "id" in parsed) {
         selectedOrder = parsed as LogisticsOrder;
       }
@@ -54,7 +64,13 @@ function extractBoardContext(
     }
   }
 
-  return { selectedOrder, routes, orders, highlightedRecommendation };
+  return {
+    selectedOrder,
+    queryBinding,
+    routes,
+    orders,
+    highlightedRecommendation,
+  };
 }
 
 function extractMessageText(message: Message | undefined): string {
@@ -128,31 +144,95 @@ export function createDemoLogisticsAgent(): BuiltInAgent {
           typeof lastMessage.content === "string" ? lastMessage.content : "",
         );
 
+        if (result?.ok === false) {
+          const orderId = String(result.orderId ?? "");
+          const action = String(result.action ?? "");
+          const error = String(
+            result.error ?? "La operación no se pudo completar con los datos vigentes.",
+          );
+          const blockers = Array.isArray(result.blockers)
+            ? result.blockers.map((blocker) => String(blocker))
+            : [];
+          const isMoveRejected = action === "move_rejected";
+
+          yield* streamTextResponse(
+            (isMoveRejected
+              ? `No se ha movido${orderId ? ` **${orderId}**` : " el pedido"}: la ruta destino no es compatible.\n\n`
+              : `No hay una ruta válida${orderId ? ` para **${orderId}**` : ""} en este momento.\n\n`) +
+              `${error}\n` +
+              (blockers.length
+                ? `\n${blockers.map((blocker) => `- ${blocker}`).join("\n")}\n`
+                : "") +
+              `\nNo se ha resaltado ninguna ruta ni se ofrece el traslado en la tarjeta.`,
+          );
+          return;
+        }
+
         if (result?.action === "highlighted") {
           const orderId = String(result.orderId ?? "");
           const routeId = String(result.recommendedRouteId ?? "");
+          const routeCode = String(result.routeCode ?? routeId);
           const routeName = String(result.routeName ?? routeId);
           const reason = String(result.reason ?? "");
-          const remainingAfter = result.remainingWeightAfterKg;
+          const score = typeof result.score === "number" ? result.score : null;
+          const projectedWeight =
+            typeof result.projectedWeightKg === "number" ? result.projectedWeightKg : null;
+          const maxWeight =
+            typeof result.maxWeightKg === "number" ? result.maxWeightKg : null;
+          const utilization =
+            typeof result.projectedUtilizationPct === "number"
+              ? result.projectedUtilizationPct
+              : null;
+          const projectedStops =
+            typeof result.projectedStops === "number" ? result.projectedStops : null;
+          const maxStops = typeof result.maxStops === "number" ? result.maxStops : null;
+          const remainingAfter =
+            typeof result.remainingWeightAfterKg === "number"
+              ? result.remainingWeightAfterKg
+              : null;
+          const isBest = result.isBest === true;
+
+          const lines = [
+            `He analizado el pedido **${orderId}** de tu consulta con los datos vigentes del tablero.\n`,
+            `${isBest ? "La mejor alternativa es" : "La alternativa resaltada es"} **${routeCode} (${routeName})**:`,
+            `- **Motivo:** ${reason}`,
+            score !== null ? `- **Puntuación:** ${score}/100` : null,
+            projectedWeight !== null && maxWeight !== null
+              ? `- **Carga proyectada:** ${projectedWeight}/${maxWeight} kg${
+                  utilization !== null ? ` (${utilization}%)` : ""
+                }`
+              : null,
+            projectedStops !== null && maxStops !== null
+              ? `- **Paradas:** ${projectedStops}/${maxStops}`
+              : null,
+            remainingAfter !== null
+              ? `- **Margen tras el traslado:** quedarían **${remainingAfter} kg** disponibles`
+              : null,
+            `\nPuedes confirmar el traslado directamente en la tarjeta, sin escribir otro mensaje. El tablero volverá a validar la ruta antes de mover.`,
+          ].filter((line): line is string => Boolean(line));
+
+          yield* streamTextResponse(lines.join("\n"));
+          return;
+        }
+
+        if (result?.action === "move_pending_confirmation") {
+          const orderId = String(result.orderId ?? "");
+          const fromCode = String(result.fromRouteCode ?? result.fromRouteId ?? "");
+          const toCode = String(result.targetRouteCode ?? result.targetRouteId ?? "");
 
           yield* streamTextResponse(
-            `He analizado el pedido **${orderId}** que tienes seleccionado en pantalla.\n\n` +
-              `Sí, puedes moverlo. He resaltado en el tablero la ruta **${routeId} (${routeName})** como la mejor alternativa:\n` +
-              `- **Motivo:** ${reason}\n` +
-              (remainingAfter !== undefined
-                ? `- **Margen tras el traslado:** quedarían **${remainingAfter} kg** disponibles.\n\n`
-                : "\n") +
-              `Si te encaja, dime **"Muévelo a esa ruta"** o pulsa **"Confirmar traslado aquí"** directamente en la tarjeta resaltada.`,
+            `He preparado el traslado de **${orderId}** de **${fromCode}** a **${toCode}** con los datos vigentes.\n\n` +
+              `Todavía **no se ha aplicado**: revisa el destino y pulsa **Confirmar traslado a ${toCode}** en la tarjeta. El tablero volverá a validar la compatibilidad al confirmar.`,
           );
           return;
         }
 
         if (result?.action === "moved") {
           const orderId = String(result.orderId ?? "");
-          const fromRouteId = String(result.fromRouteId ?? "");
-          const toRouteId = String(result.toRouteId ?? "");
+          const fromCode = String(result.fromCode ?? result.fromRouteId ?? "");
+          const toCode = String(result.toCode ?? result.toRouteId ?? "");
           yield* streamTextResponse(
-            `Listo: he reasignado el pedido **${orderId}** desde **${fromRouteId}** hacia **${toRouteId}** y he recalculado la ocupación de ambas rutas en el tablero.`,
+            `Listo: el pedido **${orderId}** se ha reasignado de **${fromCode}** a **${toCode}** y el tablero ha recalculado la ocupación de ambas rutas.`,
           );
           return;
         }
@@ -185,12 +265,21 @@ export function createDemoLogisticsAgent(): BuiltInAgent {
         return;
       }
 
-      // Check if user mentioned an explicit order ID in text, otherwise use selectedOrder from context
+      // Resolution priority for "este pedido":
+      // 1. An explicit ID written in the message.
+      // 2. The order bound to this query when it was submitted.
+      // 3. The order currently selected on screen (fallback only).
       const orderIdMatch = userText.match(/PED-\d+/i);
       const explicitOrder = orderIdMatch
         ? board.orders.find((o) => o.id.toUpperCase() === orderIdMatch[0].toUpperCase()) ?? null
         : null;
-      const targetOrder = explicitOrder ?? board.selectedOrder;
+      const boundOrder =
+        board.queryBinding && board.queryBinding.orderId
+          ? board.orders.find((o) => o.id === board.queryBinding?.orderId) ??
+            board.queryBinding.order ??
+            null
+          : null;
+      const targetOrder = explicitOrder ?? boundOrder ?? board.selectedOrder;
 
       // Summary question about routes capacity without needing a selected order
       if (
@@ -268,14 +357,21 @@ export function createDemoLogisticsAgent(): BuiltInAgent {
         yield* emitToolCall("moveOrderToRoute", {
           orderId: targetOrder.id,
           targetRouteId: chosenRoute.id,
-          reason:
-            evalForChosen?.reasons.slice(0, 2).join(" ") ||
-            "Reasignación solicitada desde el copiloto.",
         });
         return;
       }
 
-      // Default: evaluate and highlight the best alternative route on the board
+      // Default: evaluate and highlight the best alternative route on the
+      // board. If none is feasible, still call the tool so the chat card
+      // explains the blockers instead of only writing text.
+      if (availableTools.has("highlightAlternativeRoute")) {
+        yield* emitToolCall("highlightAlternativeRoute", {
+          orderId: targetOrder.id,
+          ...(bestFeasible ? { recommendedRouteId: bestFeasible.route.id } : {}),
+        });
+        return;
+      }
+
       if (!bestFeasible) {
         const blockersSummary = evaluations
           .map((ev) => `- **${ev.route.id}:** ${ev.blockers.join(" ")}`)
@@ -287,18 +383,6 @@ export function createDemoLogisticsAgent(): BuiltInAgent {
       }
 
       const reason = bestFeasible.reasons.slice(0, 2).join(" ");
-
-      if (availableTools.has("highlightAlternativeRoute")) {
-        yield* emitToolCall("highlightAlternativeRoute", {
-          orderId: targetOrder.id,
-          recommendedRouteId: bestFeasible.route.id,
-          reason,
-          score: bestFeasible.score,
-          projectedWeightKg: bestFeasible.projectedWeightKg,
-          projectedStops: bestFeasible.route.currentStops + 1,
-        });
-        return;
-      }
 
       yield* streamTextResponse(
         `El pedido seleccionado es **${targetOrder.id}**. La mejor alternativa es **${bestFeasible.route.id} (${bestFeasible.route.name})**: ${reason}`,
