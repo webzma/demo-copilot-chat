@@ -3,12 +3,12 @@ import {
   InMemoryAgentRunner,
   createCopilotRuntimeHandler,
 } from "@copilotkit/runtime/v2";
-import { createLogisticsAgent } from "@/lib/runtime-config";
+import { createLogisticsAgent } from "@/lib/runtime-agent";
 
 const runtime = new CopilotRuntime({
-  agents: {
+  agents: () => ({
     default: createLogisticsAgent(),
-  },
+  }),
   runner: new InMemoryAgentRunner(),
 });
 

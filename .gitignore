@@ -33,6 +33,11 @@ yarn-error.log*
 # env files (can opt-in for committing if needed)
 .env*
 
+# mastra local database and dev/studio build output
+/mastra.db
+/mastra.db-*
+/.mastra/
+
 # vercel
 .vercel
 
