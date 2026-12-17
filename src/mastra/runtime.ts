@@ -7,7 +7,7 @@ export { MASTRA_DB_URL };
 
 /**
  * Instancia perezosa para el runtime de Next.js: evita abrir la base de datos
- * LibSQL durante el build o en modo demo.
+ * LibSQL durante el build o al importar el módulo.
  */
 export function getMastra(): Mastra {
   if (!mastraInstance) {

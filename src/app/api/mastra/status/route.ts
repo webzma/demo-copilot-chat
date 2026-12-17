@@ -7,17 +7,6 @@ export async function GET() {
   await connection();
   const info = getRuntimeModeInfo();
 
-  if (info.mode === "demo") {
-    return NextResponse.json({
-      ok: true,
-      runtime: "ag-ui-local-demo",
-      mode: info.mode,
-      provider: info.provider,
-      model: info.model,
-      mastra: { active: false, reason: "Sin API key: se usa el agente demo local." },
-    });
-  }
-
   try {
     const mastra = getMastra();
     const agent = mastra.getAgent(LOGISTICS_AGENT_ID);
@@ -38,6 +27,9 @@ export async function GET() {
         registeredTools: Object.keys(registeredTools),
         memory: { enabled: true, lastMessages: 20 },
         storage: { provider: "libsql", url: MASTRA_DB_URL },
+        ...(info.mode === "demo"
+          ? { reason: "Sin API key: el agente demo determinista se ejecuta dentro de Mastra." }
+          : {}),
       },
     });
   } catch (error) {

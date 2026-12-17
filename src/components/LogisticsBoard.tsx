@@ -573,10 +573,13 @@ export function LogisticsBoard() {
   const boardActions = useMemo(
     () => ({
       selectedOrderId,
+      orderRouteIds: Object.fromEntries(
+        orders.map((order) => [order.id, order.routeId]),
+      ),
       confirmRecommendedMove: (orderId: string, targetRouteId: string) =>
         executeOrderMove(orderId, targetRouteId, { requireSelection: true }),
     }),
-    [executeOrderMove, selectedOrderId],
+    [executeOrderMove, orders, selectedOrderId],
   );
 
   const handleChatSubmit = useCallback(

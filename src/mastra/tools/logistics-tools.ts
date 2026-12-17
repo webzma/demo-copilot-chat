@@ -34,6 +34,78 @@ function resolveLiveRoutes(requestContext: unknown): {
   };
 }
 
+const dataSourceSchema = z.enum(["board_context", "initial_data"]);
+
+const routeCapacityItemSchema = z.object({
+  id: z.string(),
+  code: z.string(),
+  name: z.string(),
+  driver: z.string(),
+  departure: z.string(),
+  currentWeightKg: z.number(),
+  maxWeightKg: z.number(),
+  remainingWeightKg: z.number(),
+  currentStops: z.number(),
+  maxStops: z.number(),
+  remainingStops: z.number(),
+  utilizationPct: z.number(),
+  zones: z.array(z.string()),
+  allowFragile: z.boolean(),
+});
+
+const getRouteCapacityOutputSchema = z.discriminatedUnion("ok", [
+  z.object({
+    ok: z.literal(true),
+    source: dataSourceSchema,
+    routes: z.array(routeCapacityItemSchema),
+  }),
+  z.object({
+    ok: z.literal(false),
+    source: dataSourceSchema,
+    error: z.string(),
+    availableRouteIds: z.array(z.string()),
+  }),
+]);
+
+const routeAlternativeSchema = z.object({
+  routeId: z.string(),
+  routeCode: z.string(),
+  routeName: z.string(),
+  feasible: z.boolean(),
+  score: z.number(),
+  reasons: z.array(z.string()),
+  blockers: z.array(z.string()),
+  projectedWeightKg: z.number(),
+  projectedUtilizationPct: z.number(),
+  projectedStops: z.number(),
+  maxWeightKg: z.number(),
+  maxStops: z.number(),
+  remainingWeightAfterKg: z.number(),
+});
+
+const evaluateOrderAlternativesOutputSchema = z.discriminatedUnion("ok", [
+  z.object({
+    ok: z.literal(true),
+    source: dataSourceSchema,
+    order: z.object({
+      id: z.string(),
+      customer: z.string(),
+      zone: z.string(),
+      weightKg: z.number(),
+      priority: z.string(),
+      currentRouteId: z.string(),
+    }),
+    bestRouteId: z.string().nullable(),
+    alternatives: z.array(routeAlternativeSchema),
+  }),
+  z.object({
+    ok: z.literal(false),
+    source: dataSourceSchema,
+    error: z.string(),
+    availableOrderIds: z.array(z.string()),
+  }),
+]);
+
 export const getRouteCapacityTool = createTool({
   id: "getRouteCapacity",
   description:
@@ -44,6 +116,8 @@ export const getRouteCapacityTool = createTool({
       .optional()
       .describe("Id de ruta, por ejemplo RUTA-MAD-02. Si se omite, devuelve todas."),
   }),
+  outputSchema: getRouteCapacityOutputSchema,
+  outputValidation: "warn",
   execute: async ({ routeId }, context) => {
     const { routes, source } = resolveLiveRoutes(context?.requestContext);
     const normalized = routeId?.trim().toUpperCase();
@@ -96,6 +170,8 @@ export const evaluateOrderAlternativesTool = createTool({
       .string()
       .describe("Id del pedido a evaluar, por ejemplo PED-4812."),
   }),
+  outputSchema: evaluateOrderAlternativesOutputSchema,
+  outputValidation: "warn",
   execute: async ({ orderId }, context) => {
     const { orders, source } = resolveLiveOrders(context?.requestContext);
     const normalized = orderId.trim().toUpperCase();

@@ -6,6 +6,11 @@ import type { MoveExecutionResult } from "@/lib/logistics-data";
 interface BoardActions {
   selectedOrderId: string | null;
   /**
+   * Live route of every order on the board. Chat cards use it to stop offering
+   * a confirmation once the move has already been applied from another card.
+   */
+  orderRouteIds: Record<string, string>;
+  /**
    * Applies a recommendation only while its order is still the one selected on
    * the board. Revalidates capacity, stops and compatibility before moving.
    */

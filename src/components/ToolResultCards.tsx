@@ -185,6 +185,37 @@ function MetricsTransition({
   );
 }
 
+/**
+ * Shown in cards whose move was already applied from another card. It keeps
+ * the history truthful without offering a second confirmation button.
+ */
+function MoveAlreadyAppliedNotice({
+  orderId,
+  toCode,
+}: {
+  orderId?: string;
+  toCode: string;
+}) {
+  return (
+    <div className="my-2 rounded-xl border border-emerald-200/80 bg-emerald-50/60 p-3 text-xs text-emerald-950 shadow-2xs">
+      <div className="flex items-center gap-1.5 font-semibold text-emerald-800">
+        <CheckCircle2 className="h-3.5 w-3.5" />
+        Traslado ya aplicado
+      </div>
+      <div className="mt-1.5 inline-flex items-center gap-1.5 font-mono text-[11px] font-medium text-emerald-900">
+        {orderId && <span>{orderId}</span>}
+        {orderId && <ArrowRight className="h-3 w-3 text-emerald-500" />}
+        <span className="rounded bg-white px-1.5 py-0.5 ring-1 ring-emerald-200">
+          {toCode}
+        </span>
+      </div>
+      <p className="mt-1.5 leading-relaxed text-emerald-900/80">
+        El pedido ya está en la ruta destino; no hace falta confirmar de nuevo.
+      </p>
+    </div>
+  );
+}
+
 interface HighlightToolResultCardProps {
   status: ToolCallStatus;
   args: { orderId?: string; recommendedRouteId?: string };
@@ -201,7 +232,8 @@ export function HighlightToolResultCard({
   args,
   result,
 }: HighlightToolResultCardProps) {
-  const { selectedOrderId, confirmRecommendedMove } = useBoardActions();
+  const { selectedOrderId, confirmRecommendedMove, orderRouteIds } =
+    useBoardActions();
   const [outcome, setOutcome] = useState<MoveExecutionResult | null>(null);
 
   if (status !== ToolCallStatus.Complete) {
@@ -244,6 +276,10 @@ export function HighlightToolResultCard({
   const selectionMatches =
     Boolean(orderId) && selectedOrderId === orderId;
   const failed = outcome !== null && !outcome.ok;
+  const alreadyApplied =
+    Boolean(orderId && targetRouteId) &&
+    orderId !== undefined &&
+    orderRouteIds[orderId] === targetRouteId;
 
   if (outcome?.ok) {
     return (
@@ -291,6 +327,10 @@ export function HighlightToolResultCard({
           )}
       </div>
     );
+  }
+
+  if (alreadyApplied) {
+    return <MoveAlreadyAppliedNotice orderId={orderId} toCode={routeCode} />;
   }
 
   return (
@@ -408,6 +448,7 @@ export function MoveProposalCard({
   result,
   onConfirm,
 }: MoveProposalCardProps) {
+  const { orderRouteIds } = useBoardActions();
   const [outcome, setOutcome] = useState<MoveExecutionResult | null>(null);
 
   if (status !== ToolCallStatus.Complete) {
@@ -427,6 +468,10 @@ export function MoveProposalCard({
   const orderId = parsed.orderId ?? args.orderId;
   const targetRouteId = parsed.targetRouteId ?? args.targetRouteId;
   const targetCode = parsed.targetRouteCode ?? targetRouteId ?? "ruta destino";
+  const alreadyApplied =
+    Boolean(orderId && targetRouteId) &&
+    orderId !== undefined &&
+    orderRouteIds[orderId] === targetRouteId;
 
   if (!parsed.ok) {
     return (
@@ -474,6 +519,10 @@ export function MoveProposalCard({
         </p>
       </div>
     );
+  }
+
+  if (alreadyApplied) {
+    return <MoveAlreadyAppliedNotice orderId={orderId} toCode={targetCode} />;
   }
 
   const failed = outcome && !outcome.ok;

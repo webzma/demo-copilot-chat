@@ -36,6 +36,8 @@ yarn-error.log*
 # mastra local database and dev/studio build output
 /mastra.db
 /mastra.db-*
+/mastra.duckdb*
+mastra.duckdb*
 /.mastra/
 
 # vercel

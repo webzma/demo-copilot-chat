@@ -36,7 +36,7 @@ El objetivo es demostrar cómo **CopilotKit** conecta la interfaz (contexto de p
 ## Requisitos previos
 
 - **Node.js 20.9 o superior** (recomendado Node 20 LTS o 22) y **npm**.
-- No se requiere ninguna API key para probar el flujo completo: el proyecto incluye un **modo demo AG-UI local**.
+- No se requiere ninguna API key para probar el flujo completo: el proyecto incluye un **modo demo local** con un modelo determinista que se ejecuta dentro del agente Mastra.
 - Opcional: una API key de OpenAI, Google Gemini o Anthropic si quieres usar un LLM real.
 
 ---
@@ -83,7 +83,7 @@ Modelos por defecto según la clave detectada:
 | `OPENAI_API_KEY` | OpenAI | `openai/gpt-4o-mini` |
 | `GOOGLE_API_KEY` | Google Gemini | `google/gemini-3.5-flash-lite` |
 | `ANTHROPIC_API_KEY` | Anthropic | `anthropic/claude-sonnet-4-5` |
-| Ninguna | AG-UI Local Demo | `demo/logistics-rules-v1` |
+| Ninguna | Mastra Demo Local | `demo/logistics-rules-v1` |
 
 ### 3. Arrancar la aplicación
 
@@ -104,7 +104,7 @@ Abre **http://localhost:3000**.
 | `npm run start` | Sirve el build de producción. |
 | `npm run lint` | Ejecuta ESLint. |
 
-> Nota: la app Next.js usa el agente Mastra **en proceso** mediante `getLocalAgent`, por lo que no necesita tener `mastra dev` levantado para funcionar. Mastra Studio es una herramienta adicional de inspección/debug. En modo demo ni siquiera se inicializa la base de datos LibSQL.
+> Nota: la app Next.js usa el agente Mastra **en proceso** mediante `getLocalAgent`, por lo que no necesita tener `mastra dev` levantado para funcionar. Mastra Studio es una herramienta adicional de inspección/debug. La instancia de Mastra se inicializa de forma perezosa para no abrir LibSQL durante el build.
 
 ---
 
@@ -117,29 +117,27 @@ Abre **http://localhost:3000**.
 │  ┌──────────────────────────────┐                ┌─────────────────────────┐ │
 │  │ CopilotKitProvider           │  POST /api/    │ CopilotRuntime v2       │ │
 │  │  ├─ useAgentContext          │  copilotkit    │  └─ createLogisticsAgent│ │
-│  │  │   (estado del tablero)    │ ─────────────▶ │       ├─ Modo demo:     │ │
-│  │  ├─ useFrontendTool          │   AG-UI        │       │  BuiltInAgent    │ │
-│  │  │   (acciones en la UI)     │ ◀───────────── │       └─ Modo live:     │ │
-│  │  ├─ useConfigureSuggestions  │                │          getLocalAgent  │ │
-│  │  └─ CopilotChat              │                │            (@ag-ui/mastra) │
-│  └──────────────────────────────┘                │              │           │ │
-│                                                  │              ▼           │ │
-│                                                  │   Mastra Agent "logistics"│ │
-│                                                  │    ├─ getRouteCapacity    │ │
+│  │  │   (estado del tablero)    │ ─────────────▶ │       └─ getLocalAgent   │ │
+│  │  ├─ useFrontendTool          │   AG-UI        │            (@ag-ui/mastra) │
+│  │  │   (acciones en la UI)     │ ◀───────────── │              │           │ │
+│  │  ├─ useConfigureSuggestions  │                │              ▼           │ │
+│  │  └─ CopilotChat              │                │   Mastra Agent "logistics"│ │
+│  └──────────────────────────────┘                │    ├─ getRouteCapacity    │ │
 │                                                  │    ├─ evaluateOrderAlts   │ │
 │                                                  │    ├─ Memory (20 msgs)    │ │
 │                                                  │    ├─ LibSQLStore         │ │
-│                                                  │    └─ agUiContextProcessor│ │
+│                                                  │    ├─ agUiContextProcessor│ │
+│                                                  │    └─ Modelo demo / LLM   │ │
 │                                                  └─────────────────────────┘ │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ### Dos modos de ejecución
 
-1. **Modo Demo AG-UI Local (por defecto, sin API key)**  
-   `src/lib/demo-agent.ts` implementa un agente `BuiltInAgent` en modo `custom` que emite eventos AG-UI reales (`TOOL_CALL_START`, `TOOL_CALL_ARGS`, `TOOL_CALL_END`, `TEXT_MESSAGE_CHUNK`). Permite probar todo el flujo extremo a extremo sin coste ni credenciales. En este modo Mastra no se inicializa (`GET /api/mastra/status` lo indica con `mastra.active: false`).
+1. **Modo Demo Local (por defecto, sin API key)**  
+   `createLogisticsAgent()` usa el mismo `getLocalAgent` de `@ag-ui/mastra` y el mismo agente Mastra `logistics`, con su memoria, LibSQL, procesador de contexto y herramientas. El modelo es un `LanguageModelV2` determinista registrado en `src/mastra/models/demo-language-model.ts` (`demo/logistics-rules-v1`), que aplica las reglas de logística locales y emite llamadas a las herramientas frontend sin coste, red ni credenciales.
 2. **Modo LLM Real**  
-   Si defines `OPENAI_API_KEY`, `GOOGLE_API_KEY` o `ANTHROPIC_API_KEY`, `src/lib/runtime-config.ts` cambia automáticamente a modo `live` y `createLogisticsAgent()` usa `getLocalAgent` de `@ag-ui/mastra` con la instancia de Mastra (`src/mastra/runtime.ts` → `getMastra()`), su agente `logistics`, herramientas, memoria y almacenamiento LibSQL.
+   Si defines `OPENAI_API_KEY`, `GOOGLE_API_KEY` o `ANTHROPIC_API_KEY`, `src/lib/runtime-config.ts` cambia automáticamente a modo `live` y el agente Mastra usa el modelo configurado (con cadena de respaldo opcional). En ambos modos el agente, la memoria, LibSQL y el adaptador AG-UI son los mismos.
 
 ### Endpoints de la API
 
@@ -147,7 +145,7 @@ Abre **http://localhost:3000**.
 | --- | --- | --- |
 | `/api/copilotkit/[[...slug]]` | GET, POST, PATCH, DELETE | Runtime de CopilotKit (`CopilotRuntime` v2) que atiende al chat y al protocolo AG-UI. |
 | `/api/copilot-mode` | GET | Devuelve el modo activo (`live`/`demo`), proveedor y modelo. |
-| `/api/mastra/status` | GET | Comprueba el estado del runtime y, en modo live, agente, herramientas, memoria y almacenamiento de Mastra. |
+| `/api/mastra/status` | GET | Comprueba el estado del runtime, agente, herramientas, memoria y almacenamiento de Mastra (también en modo demo). |
 
 ### Estructura relevante del proyecto
 
@@ -169,14 +167,14 @@ src/
 │  └─ ...                            # Rutas, detalle de pedido, medidores de capacidad
 ├─ lib/
 │  ├─ logistics-data.ts              # Datos y cálculos compartidos (única fuente de verdad)
-│  ├─ demo-agent.ts                  # Agente AG-UI local sin credenciales
-│  ├─ runtime-agent.ts               # Selecciona agente demo o Mastra según el entorno
+│  ├─ runtime-agent.ts               # Agente AG-UI respaldado por Mastra (demo o live)
 │  └─ runtime-config.ts              # Detección de proveedor/modelo
 └─ mastra/
    ├─ index.ts                       # Punto de entrada para Mastra CLI/Studio
    ├─ create.ts                      # Instancia Mastra, agente y LibSQLStore
    ├─ runtime.ts                     # Instancia perezosa para Next.js (getMastra)
    ├─ agents/logistics-agent.ts      # Agente "logistics": instrucciones, tools, memoria
+   ├─ models/demo-language-model.ts  # Modelo determinista local para modo demo
    ├─ tools/logistics-tools.ts       # Herramientas servidor de solo lectura
    ├─ processors/ag-ui-context.ts    # Inyecta el contexto AG-UI en el agente
    └─ ag-ui-context.ts               # Utilidades para leer el contexto AG-UI
@@ -215,11 +213,11 @@ Con la app arrancada en `http://localhost:3000`:
 # Modo activo y proveedor/modelo
 curl http://localhost:3000/api/copilot-mode
 
-# Estado de Mastra en modo live: agente, herramientas, memoria y almacenamiento
+# Estado de Mastra: agente, herramientas, memoria y almacenamiento
 curl http://localhost:3000/api/mastra/status
 ```
 
-En modo demo, `/api/mastra/status` responde `runtime: "ag-ui-local-demo"` y `mastra.active: false`. Al configurar una API key en `.env.local` y reiniciar `npm run dev`, pasará a `runtime: "mastra-in-process"` con el agente `logistics` y sus herramientas.
+Tanto en modo demo como en modo live, `/api/mastra/status` responde `runtime: "mastra-in-process"` y `mastra.active: true` con el agente `logistics`, memoria y LibSQL. En modo demo el modelo es `demo/logistics-rules-v1`; al configurar una API key en `.env.local` y reiniciar `npm run dev`, el agente pasará a usar el LLM real.
 
 Para inspeccionar/probar el agente desde Mastra Studio:
 
@@ -233,5 +231,5 @@ npm run mastra:studio
 
 - **Sigue arrancando en modo demo aunque he creado el archivo de entorno**: confirma que el archivo se llama `.env.local` (no `.env.example`) y reinicia `npm run dev` tras cambiar variables.
 - **Error de modelo con API key**: revisa que `COPILOT_MODEL` tenga el formato `proveedor/modelo` soportado por Mastra y que la clave corresponda al proveedor.
-- **Problemas con la base de datos de Mastra**: por defecto se usa `./mastra.db` (ignorado por git). Puedes borrar ese archivo o cambiar `MASTRA_DB_URL` en `.env.local`. El modo demo no usa la base de datos.
+- **Problemas con la base de datos de Mastra**: por defecto se usa `./mastra.db` (ignorado por git). Puedes borrar ese archivo o cambiar `MASTRA_DB_URL` en `.env.local`. El modo demo también usa LibSQL para la memoria del agente.
 - **El chat no responde**: comprueba en la consola del navegador la llamada a `/api/copilotkit` y que el servidor de Next.js esté en el puerto 3000.
